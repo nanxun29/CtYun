@@ -8,4 +8,5 @@ WORKDIR /app
 COPY ./publish/ ./
 
 # 启动程序
+EXPOSE 8080
 ENTRYPOINT ["dotnet", "CtYun.dll"]

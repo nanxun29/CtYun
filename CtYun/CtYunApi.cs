@@ -26,6 +26,7 @@ namespace CtYun
 
         private readonly HttpClient client;
 
+        internal WebPanel Panel { get; init; }
         public LoginInfo LoginInfo { get; set; }
         public CtYunApi(string deviceCode)
         {
@@ -46,7 +47,13 @@ namespace CtYun
         {
             for (int i = 1; i < 4; i++)
             {
-                var captchaCode = await GetCaptcha(await GetLoginCaptcha(userphone));
+                string captchaCode;
+                do
+                {
+                    var img = await GetLoginCaptcha(userphone);
+                    if (img == null) return false;
+                    captchaCode = await GetCaptcha(img);
+                } while (Panel != null && captchaCode == "");
                 if (string.IsNullOrEmpty(captchaCode))
                 {
                     continue;
@@ -155,6 +162,8 @@ namespace CtYun
             try
             {
                 if (img == null || img.Length == 0) return "";
+                if (Panel != null)
+                    return await Panel.Ask("captcha", LoginInfo == null ? "输入图形验证码" : "输入图形验证码以发送短信", img);
                 if (Environment.GetEnvironmentVariable("CTYUN_MANUAL_CAPTCHA") == "1")
                 {
                     var directory = Directory.CreateTempSubdirectory("ctyun-");

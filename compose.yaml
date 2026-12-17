@@ -1,0 +1,17 @@
+services:
+  ctyun:
+    image: ccr.ccs.tencentyun.com/nanxun111/ctyun:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      APP_USER: "${APP_USER:?请设置账号}"
+      APP_PASSWORD: "${APP_PASSWORD:?请设置密码}"
+      DEVICECODE: "${DEVICECODE:?请设置设备码}"
+      CTYUN_PHONE_NAME: "${CTYUN_PHONE_NAME:-云智手机}"
+      CTYUN_ADMIN_PIN: "${CTYUN_ADMIN_PIN:?请设置六位数字管理密码}"
+      CTYUN_DATA_DIR: /data
+    volumes:
+      - ctyun-data:/data
+volumes:
+  ctyun-data:

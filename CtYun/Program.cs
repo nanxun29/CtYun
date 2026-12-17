@@ -23,36 +23,69 @@ var globalCts = new CancellationTokenSource();
 Utility.WriteLine(ConsoleColor.Green, $"版本：v {Assembly.GetEntryAssembly()?.GetName().Version}");
 
 var (userPhone, password, deviceCode) = ResolveCredentials();
-if (string.IsNullOrEmpty(userPhone)) return;
-
-var cyApi = new CtYunApi(deviceCode);
-try
+if (string.IsNullOrWhiteSpace(userPhone) || string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(deviceCode))
 {
-    if (!await PerformLoginSequence(cyApi, userPhone, password))
+    Console.Error.WriteLine("请配置 APP_USER、APP_PASSWORD 和 DEVICECODE。");
+    Environment.ExitCode = 1;
+    return;
+}
+
+var pin = Environment.GetEnvironmentVariable("CTYUN_ADMIN_PIN");
+var panel = pin == null ? null : new WebPanel(pin);
+var directory = Environment.GetEnvironmentVariable("CTYUN_DATA_DIR");
+var cache = string.IsNullOrWhiteSpace(directory) ? null : new SessionCache(directory, userPhone, password, deviceCode);
+var cyApi = new CtYunApi(deviceCode) { Panel = panel, LoginInfo = cache?.Load() };
+List<Desktop> devices = null;
+if (cyApi.LoginInfo != null)
+{
+    devices = await cyApi.GetLlientListAsync();
+    if (devices != null) Console.WriteLine("已验证并恢复登录会话。");
+}
+var retryLogin = false;
+while (devices == null)
+{
+    if (panel != null)
     {
+        if (retryLogin) await panel.Ask("retry", "登录或设备查询失败，请检查账号和网络");
+        else await panel.Ask("start", "需要登录天翼云，请获取验证码");
+    }
+    cyApi = new CtYunApi(deviceCode) { Panel = panel };
+    try
+    {
+        if (await PerformLoginSequence(cyApi, userPhone, password))
+            devices = await cyApi.GetLlientListAsync();
+    }
+    catch (OperationCanceledException) { Console.WriteLine("登录取消或超时。"); }
+    if (devices == null)
+    {
+        if (panel != null)
+        {
+            retryLogin = true;
+            continue;
+        }
         Environment.ExitCode = 1;
         return;
     }
-}
-catch (OperationCanceledException)
-{
-    Utility.WriteLine(ConsoleColor.Yellow, "登录已取消。");
-    return;
+    try { cache?.Save(cyApi.LoginInfo); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine("无法保存会话，请检查数据目录权限。");
+    }
 }
 
 Console.CancelKeyPress += (s, e) => { e.Cancel = true; globalCts.Cancel(); };
 var target = Environment.GetEnvironmentVariable("CTYUN_PHONE_NAME");
 try
 {
-    var devices = await cyApi.GetLlientListAsync();
-    while (devices == null && target != null && !args.Contains("--list"))
+    if (devices.Count == 0)
     {
-        await Task.Delay(30000, globalCts.Token);
-        devices = await cyApi.GetLlientListAsync().WaitAsync(globalCts.Token);
-    }
-    if (devices == null || devices.Count == 0)
-    {
+        if (panel != null)
+        {
+            panel.Report("账号中未找到设备，请检查账号后重启容器");
+            await Task.Delay(Timeout.Infinite, globalCts.Token);
+        }
         Utility.WriteLine(ConsoleColor.Red, "未获取到设备，无法启动保活。");
+        Environment.ExitCode = 1;
         return;
     }
     if (args.Contains("--list"))
@@ -73,6 +106,7 @@ try
         devices = new List<Desktop> { selected };
         target = null;
     }
+    if (panel != null && target == null) target = "云智手机";
     if (target == null && devices.Count > 1)
     {
         Utility.WriteLine(ConsoleColor.Yellow, "检测到多台设备，请先用 --list 查看名称并设置 CTYUN_PHONE_NAME。");
@@ -85,6 +119,11 @@ try
         if (string.IsNullOrWhiteSpace(target) || devices.Count != 1 ||
             string.IsNullOrWhiteSpace(devices[0].DesktopId))
         {
+            if (panel != null)
+            {
+                panel.Report("无法唯一匹配设备，请修改 CTYUN_PHONE_NAME 后重建容器");
+                await Task.Delay(Timeout.Infinite, globalCts.Token);
+            }
             Utility.WriteLine(ConsoleColor.Red, "无法唯一匹配云手机，已停止。请用 --list 核对名称。");
             return;
         }
@@ -105,11 +144,13 @@ async Task KeepAliveWorkerWithForcedReset(Desktop desktop, CancellationToken glo
             var current = devices?.FirstOrDefault(d => d.DesktopId == desktop.DesktopId);
             if (current == null)
             {
+                panel?.Report("设备状态不可用，30 秒后重试");
                 Utility.WriteLine(ConsoleColor.Yellow, "未获取到目标设备状态，30 秒后重试。");
                 await Task.Delay(30000, globalToken);
                 continue;
             }
             Utility.WriteLine(ConsoleColor.Cyan, $"[{desktop.DesktopCode}] 状态 {current.UseStatusText}");
+            panel?.Report($"{current.DesktopName} · {current.UseStatusText}，正在检查连接");
             var running = current.UseStatusText == "运行中";
             if (!running && DateTimeOffset.UtcNow < nextWake)
             {
@@ -177,6 +218,7 @@ async Task KeepAliveWorkerWithForcedReset(Desktop desktop, CancellationToken glo
         }
         catch (Exception ex)
         {
+            panel?.Report("连接失败，15 秒后重试");
             Utility.WriteLine(ConsoleColor.Red, $"连接异常 {ex.Message}，15 秒后重试。");
         }
         await Task.Delay(15000, globalToken);
@@ -228,6 +270,7 @@ async Task ReceiveLoop(ClientWebSocket ws, Desktop desktop, CancellationToken ct
                             var byUserName = new SendInfo { Type = 118, Data = Encoding.UTF8.GetBytes("{\"type\":1,\"userName\":\"" + cyApi.LoginInfo.UserName + "\",\"userInfo\":\"\",\"userId\":" + cyApi.LoginInfo.UserId + "}") }.ToBuffer(true);
                             await ws.SendAsync(byUserName, WebSocketMessageType.Binary, true, ct);
 
+                            panel?.Report($"{desktop.DesktopName} · 已完成握手", true);
                             Utility.WriteLine(ConsoleColor.Green, "收到服务端初始化，已发送用户信息。");
                         }
                     }
@@ -263,8 +306,10 @@ static async Task<bool> PerformLoginSequence(CtYunApi api, string u, string p)
     if (!api.LoginInfo.BondedDevice)
     {
         if (!await api.GetSmsCodeAsync(u)) return false;
-        Console.Write("短信验证码: ");
-        if (!await api.BindingDeviceAsync(Console.ReadLine())) return false;
+        string code;
+        if (api.Panel != null) code = await api.Panel.Ask("sms", "输入短信验证码以绑定设备");
+        else { Console.Write("短信验证码: "); code = Console.ReadLine(); }
+        if (string.IsNullOrEmpty(code) || !await api.BindingDeviceAsync(code)) return false;
     }
     return true;
 }

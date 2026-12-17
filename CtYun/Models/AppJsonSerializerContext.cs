@@ -10,6 +10,8 @@ namespace CtYun
 {
     //Aot编译需要
     [JsonSerializable(typeof(ConnecMessage))]
+    [JsonSerializable(typeof(PanelState))]
+    [JsonSerializable(typeof(LoginInfo))]
 
     [JsonSerializable(typeof(ResultBase<ChallengeData>))]
     [JsonSerializable(typeof(ResultBase<ClientInfo>))]

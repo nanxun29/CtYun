@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CtYun · 云手机管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;background:radial-gradient(ellipse at top,#d9f4ee,transparent 65%),#eef3f7;color:#132e3a;font:16px/1.6 system-ui,sans-serif}
+main{width:min(420px,92vw);padding:32px;background:white;border-radius:24px;box-shadow:0 18px 64px #12394515}
+header{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:750;color:#087366}
+svg{background:#09695f;border-radius:12px;padding:7px}h1{font-size:24px;margin:28px 0 8px}p,small{color:#536977}input,button{width:100%;font:inherit;padding:12px;border-radius:11px;margin-top:12px}
+input{border:1px solid #bbcbd0;letter-spacing:.2em}button{cursor:pointer;background:#086b5f;color:white;font-weight:600;border:none}button:hover{filter:brightness(1.1)}button:disabled{opacity:.6}
+#exit,#refresh{background:none;color:#086b5f}#exit{margin:0 0 0 auto;width:auto;font-size:14px}img{display:block;width:170px;margin:20px auto}#error{color:#b53825}#error:empty,[hidden]{display:none}
+footer{margin-top:24px;border-top:1px solid #edf1f2;padding-top:16px;font-size:13px;color:#55707a}
+</style></head><body><main>
+<header><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>CtYun<button id="exit" hidden>退出管理</button></header>
+<h1>云手机管理</h1>
+<form id="login"><label for="pin">管理员密码</label>
+<input type="password" id="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" placeholder="6 位数字" required>
+<button>进入管理页</button></form>
+<section hidden id="dashboard"><p id="message" role="status"></p>
+<form id="challenge"><img id="picture" alt="图形验证码" hidden>
+<input id="code" aria-label="验证码" placeholder="验证码" autocomplete="off" maxlength="12" autocapitalize="off">
+<button id="submitCode">提交验证</button><button type="button" id="refresh">换一张</button></form>
+<footer id="last"></footer></section><p id="error" role="alert"></p>
+</main><script>
+const $=id=>document.getElementById(id);
+let token='', current='', busy=false;
+function reset(){
+  token=current=''; $('login').hidden=false; $('dashboard').hidden=$('exit').hidden=true;
+  $('picture').removeAttribute('src'); $('code').value=''; $('message').textContent='';
+}
+async function api(path,body=''){
+  const res=await fetch('/'+path,{method:'POST',headers:{'X-CtYun':'1','X-Challenge':current,Authorization:'Bearer '+token},body});
+  if(res.status===401) reset();
+  if(!res.ok) throw Error(({401:'密码错误或登录已过期',429:'尝试次数过多，请 5 分钟后再试',409:'验证码已更新，请重新输入'})[res.status]||'提交失败，请重试');
+  return res;
+}
+async function update(action='state',answer=''){
+  if(busy)return;
+  busy=true;
+  try{
+    if(action==='login'){
+      token=await (await api('login',$('pin').value)).text();
+      $('pin').value=''; action='state';
+    }
+    const s=await (await api(action,answer)).json();
+    $('login').hidden=true; $('dashboard').hidden=$('exit').hidden=false;
+    $('message').textContent=s.Message;
+    $('last').textContent='最近握手　'+(s.LastHandshake?new Date(s.LastHandshake).toLocaleString():'暂无记录');
+    $('challenge').hidden=!s.Id;
+    if(s.Id!==current){
+      current=s.Id; $('code').value='';
+      const need=s.Mode==='captcha'||s.Mode==='sms';
+      $('picture').hidden=$('refresh').hidden=!s.Image;
+      if(s.Image)$('picture').src='data:image/jpeg;base64,'+s.Image;
+      else $('picture').removeAttribute('src');
+      $('code').hidden=!need; $('code').required=need;
+      $('code').type=s.Mode==='sms'?'password':'text';
+      $('code').inputMode=s.Mode==='sms'?'numeric':'text';
+      $('submitCode').textContent=need?'提交验证':s.Mode==='retry'?'重试':'获取验证码';
+      if(need)$('code').focus();
+    }
+    $('error').textContent='';
+  }catch(e){$('error').textContent=e instanceof TypeError?'管理服务连接中断，请检查容器':e.message}
+  finally{busy=false}
+}
+$('login').onsubmit=e=>{e.preventDefault();update('login')};
+$('challenge').onsubmit=e=>{e.preventDefault();update('answer',$('code').value)};
+$('refresh').onclick=()=>update('answer','');
+$('exit').onclick=async()=>{try{await api('logout')}finally{location.reload()}};
+setInterval(()=>{if(token&&!busy)update()},2500);
+</script></body></html>
