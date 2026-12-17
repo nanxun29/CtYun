@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      arch:
+        description: Target architecture (latest is amd64)
+        type: choice
+        options: [amd64, arm64]
+        default: amd64
 
 permissions:
   contents: read
@@ -19,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      ARCH: ${{ inputs.arch || 'amd64' }}
+      TAG: ${{ inputs.arch == 'arm64' && 'arm64' || 'latest' }}
       IMAGE: ccr.ccs.tencentyun.com/nanxun111/ctyun
     steps:
       - uses: actions/checkout@v4
@@ -37,28 +45,27 @@ jobs:
           registry: ccr.ccs.tencentyun.com
           username: ${{ secrets.CCC_USERNAME }}
           password: ${{ secrets.CCC_PASSWORD }}
-      - name: Build and push one platform and one layer at a time
-        env:
-          PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/master' }}
-          SKOPEO: quay.io/skopeo/stable@sha256:c4c8a9d6fc95e331fa92fc31de3f6c9b5fe4761c82f0acb99669eef067fb7c33
-        run: |
-          for arch in amd64 arm64; do
-            tag="$IMAGE:sha-$GITHUB_SHA-$arch"
-            docker buildx build --platform "linux/$arch" --provenance=false \
-              --output "type=oci,dest=/tmp/$arch.tar" -f CtYun/Dockerfile .
-            if [ "$PUBLISH" = true ]; then
-              docker run --rm -v "/tmp/$arch.tar:/image.tar:ro" \
-                -v "${DOCKER_CONFIG:-$HOME/.docker}/config.json:/auth.json:ro" \
-                "$SKOPEO" --command-timeout 5m --override-arch "$arch" copy --image-parallel-copies 1 \
-                --format v2s2 --authfile /auth.json \
-                oci-archive:/image.tar "docker://$tag"
-            fi
-          done
-      - name: Publish multi-platform manifests
+      - name: Build and push ${{ env.ARCH }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: CtYun/Dockerfile
+          platforms: linux/${{ env.ARCH }}
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/master' }}
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.title=CtYun
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=ctyun-${{ env.ARCH }}
+          cache-to: type=gha,scope=ctyun-${{ env.ARCH }},mode=max
+      - name: Verify published digest
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          for tag in "sha-$GITHUB_SHA" latest; do
-            docker buildx imagetools create -t "$IMAGE:$tag" \
-              "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
-            docker buildx imagetools inspect "$IMAGE:$tag"
-          done
+          docker buildx imagetools inspect "$IMAGE:$TAG" | grep -F "$DIGEST"
+          echo "$IMAGE:$TAG @$DIGEST" >> "$GITHUB_STEP_SUMMARY"
