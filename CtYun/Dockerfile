@@ -7,8 +7,5 @@ WORKDIR /app
 # 将构建好的发布文件复制到容器中
 COPY ./publish/ ./
 
-ENV APP_USER=defaultuser \
-    APP_PASSWORD=defaultpass
-
 # 启动程序
 ENTRYPOINT ["dotnet", "CtYun.dll"]

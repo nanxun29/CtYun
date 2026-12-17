@@ -20,7 +20,8 @@ docker run -it \
   -e APP_USER="你的账号" \
   -e APP_PASSWORD='你的密码' \
   -e DEVICECODE='设备Id' \
-  su3817807/ctyun:latest
+  -e CTYUN_PHONE_NAME="云智手机" \
+  ccr.ccs.tencentyun.com/nanxun111/ctyun:latest
 
 ```
 
@@ -31,7 +32,8 @@ docker run -d \
   -e APP_USER="你的账号" \
   -e APP_PASSWORD='你的密码' \
   -e DEVICECODE='设备Id' \
-  su3817807/ctyun:latest
+  -e CTYUN_PHONE_NAME="云智手机" \
+  ccr.ccs.tencentyun.com/nanxun111/ctyun:latest
 
 ```
 ### 查看日志检查是否登录并连接成功。

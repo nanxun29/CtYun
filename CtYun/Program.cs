@@ -26,65 +26,123 @@ var (userPhone, password, deviceCode) = ResolveCredentials();
 if (string.IsNullOrEmpty(userPhone)) return;
 
 var cyApi = new CtYunApi(deviceCode);
-if (!await PerformLoginSequence(cyApi, userPhone, password)) return;
-
-var desktopList = await cyApi.GetLlientListAsync();
-var activeDesktops = new List<Desktop>();
-foreach (var d in desktopList)
+try
 {
-    if (d.UseStatusText!= "运行中")
+    if (!await PerformLoginSequence(cyApi, userPhone, password))
     {
-        Utility.WriteLine(ConsoleColor.Red, $"[{d.DesktopCode}] [{d.UseStatusText}]电脑未开机，正在开机，请在2分钟后重新运行软件");
-    }
-    var connectResult = await cyApi.ConnectAsync(d.DesktopId);
-    if (connectResult.Success && connectResult.Data.DesktopInfo != null)
-    {
-        d.DesktopInfo = connectResult.Data.DesktopInfo;
-        activeDesktops.Add(d);
-    }
-    else
-    {
-        Utility.WriteLine(ConsoleColor.Red, $"Connect Error: [{d.DesktopId}] {connectResult.Msg}");
+        Environment.ExitCode = 1;
+        return;
     }
 }
-
-if (activeDesktops.Count == 0) return;
-
-Utility.WriteLine(ConsoleColor.Yellow, "保活任务启动：每 60 秒强制重连一次。");
-
-// 为每台设备开启独立的保活任务
-var tasks = activeDesktops.Select(d => KeepAliveWorkerWithForcedReset(d, globalCts.Token));
-
-//状态为cr.START，先接收到CLINK_MAGIC【REDQ】消息，
-//然后状态变为cr.LINK 然后加密后发送校验包
-//然后状态变为cr.TICKET 发送登录信息
-//最后变成cr.READY开始保活
-
+catch (OperationCanceledException)
+{
+    Utility.WriteLine(ConsoleColor.Yellow, "登录已取消。");
+    return;
+}
 
 Console.CancelKeyPress += (s, e) => { e.Cancel = true; globalCts.Cancel(); };
-
-try { await Task.WhenAll(tasks); }
-catch (OperationCanceledException) { Utility.WriteLine(ConsoleColor.Yellow, "程序已停止。"); }
-
+var target = Environment.GetEnvironmentVariable("CTYUN_PHONE_NAME");
+try
+{
+    var devices = await cyApi.GetLlientListAsync();
+    while (devices == null && target != null && !args.Contains("--list"))
+    {
+        await Task.Delay(30000, globalCts.Token);
+        devices = await cyApi.GetLlientListAsync().WaitAsync(globalCts.Token);
+    }
+    if (devices == null || devices.Count == 0)
+    {
+        Utility.WriteLine(ConsoleColor.Red, "未获取到设备，无法启动保活。");
+        return;
+    }
+    if (args.Contains("--list"))
+    {
+        foreach (var device in devices)
+            Console.WriteLine($"{device.DesktopName}  {device.UseStatusText}");
+        return;
+    }
+    if (args.Contains("--select"))
+    {
+        for (int i = 0; i < devices.Count; i++)
+            Console.WriteLine($"{i + 1}. {devices[i].DesktopName}  {devices[i].UseStatusText}");
+        Console.Write("请选择云手机序号（回车取消）：");
+        if (!int.TryParse(Console.ReadLine(), out var index) || index < 1 || index > devices.Count)
+            return;
+        var selected = devices[index - 1];
+        if (string.IsNullOrWhiteSpace(selected.DesktopId)) return;
+        devices = new List<Desktop> { selected };
+        target = null;
+    }
+    if (target == null && devices.Count > 1)
+    {
+        Utility.WriteLine(ConsoleColor.Yellow, "检测到多台设备，请先用 --list 查看名称并设置 CTYUN_PHONE_NAME。");
+        Environment.ExitCode = 1;
+        return;
+    }
+    if (target != null)
+    {
+        devices = devices.Where(d => d.DesktopName == target).ToList();
+        if (string.IsNullOrWhiteSpace(target) || devices.Count != 1 ||
+            string.IsNullOrWhiteSpace(devices[0].DesktopId))
+        {
+            Utility.WriteLine(ConsoleColor.Red, "无法唯一匹配云手机，已停止。请用 --list 核对名称。");
+            return;
+        }
+    }
+    await Task.WhenAll(devices.Select(d => KeepAliveWorkerWithForcedReset(d, globalCts.Token)));
+}
+catch (OperationCanceledException) when (globalCts.IsCancellationRequested) { }
 
 async Task KeepAliveWorkerWithForcedReset(Desktop desktop, CancellationToken globalToken)
 {
     var initialPayload = Convert.FromBase64String("UkVEUQIAAAACAAAAGgAAAAAAAAABAAEAAAABAAAAEgAAAAkAAAAECAAA");
-    var uri = new Uri($"wss://{desktop.DesktopInfo.ClinkLvsOutHost}/clinkProxy/{desktop.DesktopId}/MAIN");
-
+    var nextWake = DateTimeOffset.MinValue;
     while (!globalToken.IsCancellationRequested)
     {
-        // 为本次 60 秒生命周期创建独立的控制源
-        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(globalToken);
-        sessionCts.CancelAfter(TimeSpan.FromMinutes(60)); // 60秒后自动触发取消
-
-        using var client = new ClientWebSocket();
-        client.Options.SetRequestHeader("Origin", "https://pc.ctyun.cn");
-        client.Options.AddSubProtocol("binary");
-
         try
         {
-            Utility.WriteLine(ConsoleColor.Cyan, $"[{desktop.DesktopCode}] === 新周期开始，尝试连接 ===");
+            var devices = await cyApi.GetLlientListAsync().WaitAsync(globalToken);
+            var current = devices?.FirstOrDefault(d => d.DesktopId == desktop.DesktopId);
+            if (current == null)
+            {
+                Utility.WriteLine(ConsoleColor.Yellow, "未获取到目标设备状态，30 秒后重试。");
+                await Task.Delay(30000, globalToken);
+                continue;
+            }
+            Utility.WriteLine(ConsoleColor.Cyan, $"[{desktop.DesktopCode}] 状态 {current.UseStatusText}");
+            var running = current.UseStatusText == "运行中";
+            if (!running && DateTimeOffset.UtcNow < nextWake)
+            {
+                await Task.Delay(15000, globalToken);
+                continue;
+            }
+
+            // 连接请求可触发开机。启动期间仅轮询状态，避免连续唤醒。
+            var result = await cyApi.ConnectAsync(desktop.DesktopId).WaitAsync(globalToken);
+            if (!running)
+            {
+                nextWake = DateTimeOffset.UtcNow.AddMinutes(2);
+                Utility.WriteLine(ConsoleColor.Yellow, $"已请求连接，返回码 {result?.Code}，等待设备运行。");
+                await Task.Delay(15000, globalToken);
+                continue;
+            }
+            nextWake = DateTimeOffset.MinValue;
+            if (result?.Success == true && result.Data?.DesktopInfo == null)
+            {
+                Utility.WriteLine(ConsoleColor.Yellow, "设备运行中，连接信息尚未返回，15 秒后重新获取。");
+                await Task.Delay(15000, globalToken);
+                continue;
+            }
+            if (result?.Success != true)
+                throw new InvalidOperationException($"获取连接信息失败，返回码 {result?.Code}");
+
+            desktop.DesktopInfo = result.Data.DesktopInfo;
+            var uri = new Uri($"wss://{desktop.DesktopInfo.ClinkLvsOutHost}/clinkProxy/{desktop.DesktopId}/MAIN");
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(globalToken);
+            sessionCts.CancelAfter(TimeSpan.FromSeconds(60));
+            using var client = new ClientWebSocket();
+            client.Options.SetRequestHeader("Origin", "https://pc.ctyun.cn");
+            client.Options.AddSubProtocol("binary");
             await client.ConnectAsync(uri, sessionCts.Token);
 
             // 1. 发送 Json 握手信息
@@ -107,46 +165,22 @@ async Task KeepAliveWorkerWithForcedReset(Desktop desktop, CancellationToken glo
             await Task.Delay(500, sessionCts.Token);
             await client.SendAsync(initialPayload, WebSocketMessageType.Binary, true, sessionCts.Token);
 
-            // 3. 运行接收循环，直到 60 秒时间到
-            Utility.WriteLine(ConsoleColor.Green, $"[{desktop.DesktopCode}] 连接已就绪，保持 60 秒...");
-
-            try
-            {
-                
-                await ReceiveLoop(client, desktop, sessionCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                Utility.WriteLine(ConsoleColor.Yellow, $"[{desktop.DesktopCode}] 60秒时间到，准备重连...");
-            }
+            Utility.WriteLine(ConsoleColor.Cyan, "握手请求已发送，等待服务端初始化。");
+            await ReceiveLoop(client, desktop, sessionCts.Token);
+            Utility.WriteLine(ConsoleColor.Yellow, "连接提前结束，稍后重试。");
         }
-        catch (Exception ex) when (!(ex is OperationCanceledException))
+        catch (OperationCanceledException) when (globalToken.IsCancellationRequested) { return; }
+        catch (OperationCanceledException)
         {
-            Utility.WriteLine(ConsoleColor.Red, $"[{desktop.DesktopCode}] 异常: {ex.Message}");
-            await Task.Delay(5000, globalToken); // 出错后等5秒再试，防止死循环刷请求
+            Utility.WriteLine(ConsoleColor.Yellow, "本轮超时，重新检查设备状态。");
+            continue;
         }
-        finally
+        catch (Exception ex)
         {
-            if (client.State == WebSocketState.Open)
-            {
-                await client.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Timeout Reset", CancellationToken.None);
-            }
+            Utility.WriteLine(ConsoleColor.Red, $"连接异常 {ex.Message}，15 秒后重试。");
         }
+        await Task.Delay(15000, globalToken);
     }
-}
-
-async Task Ping(ClientWebSocket ws, Desktop desktop, CancellationToken ct)
-{
-    //setAppState
-    while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
-    {
-
-        var byHandlePong = new SendInfo { Type = 7}.ToBuffer(false);
-        await ws.SendAsync(byHandlePong, WebSocketMessageType.Binary, true, ct);
-        Utility.WriteLine(ConsoleColor.DarkGreen, $"[{desktop.DesktopCode}] -> 发送AppState成功");
-        await Task.Delay(3000, ct);
-    }
-
 }
 
 async Task ReceiveLoop(ClientWebSocket ws, Desktop desktop, CancellationToken ct)
@@ -156,14 +190,21 @@ async Task ReceiveLoop(ClientWebSocket ws, Desktop desktop, CancellationToken ct
 
     while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
     {
-        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-        if (result.MessageType == WebSocketMessageType.Close) break;
-
-        if (result.Count > 0)
+        using var message = new MemoryStream();
+        WebSocketReceiveResult result;
+        do
         {
-            var data = buffer.AsSpan(0, result.Count).ToArray();
-            var hex = BitConverter.ToString(data).Replace("-", "");
-            if (hex.StartsWith("52454451", StringComparison.OrdinalIgnoreCase))
+            result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+            if (result.MessageType == WebSocketMessageType.Close) return;
+            if (message.Length + result.Count > 1024 * 1024)
+                throw new InvalidDataException("服务端消息超过 1 MiB");
+            message.Write(buffer, 0, result.Count);
+        } while (!result.EndOfMessage);
+
+        if (message.Length > 0)
+        {
+            var data = message.ToArray();
+            if (data.AsSpan().StartsWith("REDQ"u8))
             {
                 //sendTicket
 
@@ -187,45 +228,14 @@ async Task ReceiveLoop(ClientWebSocket ws, Desktop desktop, CancellationToken ct
                             var byUserName = new SendInfo { Type = 118, Data = Encoding.UTF8.GetBytes("{\"type\":1,\"userName\":\"" + cyApi.LoginInfo.UserName + "\",\"userInfo\":\"\",\"userId\":" + cyApi.LoginInfo.UserId + "}") }.ToBuffer(true);
                             await ws.SendAsync(byUserName, WebSocketMessageType.Binary, true, ct);
 
-                            //发送了就会挤掉其他上线的客户端
-                            //var bylogininfo = new sendinfo { type = 112, data = desktop.desktopinfo.tobuffer(devicecode) }.tobuffer(false);
-                            //await ws.sendasync(bylogininfo, websocketmessagetype.binary, true, ct);
-
-                            //var byClinkVersion = new SendInfo { Type = 116 }.ToBuffer(false);
-                            //await ws.SendAsync(byClinkVersion, WebSocketMessageType.Binary, true, ct);
-
-
-
-                            //Utility.WriteLine(ConsoleColor.DarkGreen, $"[{desktop.DesktopCode}] -> 发送Init数据成功");
-                            //_ = Ping(ws, desktop, ct);
-                        }
-                        else if (info.Type == 4)
-                        {
-                            //await Task.Delay(2000);
-                            //var byHandlePong = new SendInfo { Type = 3, Data = info.Data.Take(12).ToArray() }.ToBuffer(false);
-                            //await ws.SendAsync(byHandlePong, WebSocketMessageType.Binary, true, ct);
-                            //Utility.WriteLine(ConsoleColor.DarkGreen, $"[{desktop.DesktopCode}] -> 发送Pong成功{info.Size}");
-
-                        }
-                        else
-                        {
-                            //if (info.Type != 0)
-                            //{
-                            //    Console.WriteLine(info.Type);
-                            //    Console.WriteLine(info.Size);
-                            //}
-
+                            Utility.WriteLine(ConsoleColor.Green, "收到服务端初始化，已发送用户信息。");
                         }
                     }
-                    
-
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    Console.WriteLine(ex.Message);
-
+                    throw new InvalidDataException("处理服务端消息失败", ex);
                 }
-                
             }
         }
     }
@@ -234,7 +244,7 @@ async Task ReceiveLoop(ClientWebSocket ws, Desktop desktop, CancellationToken ct
 #region 辅助工具
 static (string user, string pwd, string code) ResolveCredentials()
 {
-    if (IsRunningInContainer() || Debugger.IsAttached)
+    if (IsRunningInContainer() || Debugger.IsAttached || Environment.GetEnvironmentVariable("APP_USER") != null)
     {
         return (Environment.GetEnvironmentVariable("APP_USER"),
                 Environment.GetEnvironmentVariable("APP_PASSWORD"),
@@ -252,7 +262,7 @@ static async Task<bool> PerformLoginSequence(CtYunApi api, string u, string p)
     if (!await api.LoginAsync(u, p)) return false;
     if (!api.LoginInfo.BondedDevice)
     {
-        await api.GetSmsCodeAsync(u);
+        if (!await api.GetSmsCodeAsync(u)) return false;
         Console.Write("短信验证码: ");
         if (!await api.BindingDeviceAsync(Console.ReadLine())) return false;
     }

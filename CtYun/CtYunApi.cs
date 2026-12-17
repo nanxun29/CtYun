@@ -15,6 +15,7 @@ namespace CtYun
     internal class CtYunApi
     {
 
+        private static readonly HttpClient OcrClient = new();
         private const string orcUrl = "https://orc.1999111.xyz/ocr";
 
         private const string version = "103020001";
@@ -45,13 +46,14 @@ namespace CtYun
         {
             for (int i = 1; i < 4; i++)
             {
-                var genChallengeData = await GetGenChallengeDataAsync();
-                if (genChallengeData == null)
+                var captchaCode = await GetCaptcha(await GetLoginCaptcha(userphone));
+                if (string.IsNullOrEmpty(captchaCode))
                 {
                     continue;
                 }
-                var captchaCode = await GetCaptcha(await GetLoginCaptcha(userphone));
-                if (string.IsNullOrEmpty(captchaCode))
+                // 登录挑战仅有效 60 秒，等验证码输入完成后再申请。
+                var genChallengeData = await GetGenChallengeDataAsync();
+                if (genChallengeData == null)
                 {
                     continue;
                 }
@@ -126,7 +128,7 @@ namespace CtYun
         {
             try
             {
-                return await client.GetByteArrayAsync("https://desk.ctyun.cn:8810/api/auth/client/captcha?height=36&width=85&userInfo=" + userphone + "&mode=auto&_t=1749139280909");
+                return await client.GetByteArrayAsync("https://desk.ctyun.cn:8810/api/auth/client/captcha?height=36&width=85&userInfo=" + userphone + "&mode=auto&_t=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             }
             catch (Exception ex)
             {
@@ -139,7 +141,7 @@ namespace CtYun
         {
             try
             {
-                return await GetByteAsync("https://desk.ctyun.cn:8810/api/auth/client/validateCode/captcha?width=120&height=40&_t=1766158569152");
+                return await GetByteAsync("https://desk.ctyun.cn:8810/api/auth/client/validateCode/captcha?width=120&height=40&_t=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             }
             catch (Exception ex)
             {
@@ -152,6 +154,25 @@ namespace CtYun
         {
             try
             {
+                if (img == null || img.Length == 0) return "";
+                if (Environment.GetEnvironmentVariable("CTYUN_MANUAL_CAPTCHA") == "1")
+                {
+                    var directory = Directory.CreateTempSubdirectory("ctyun-");
+                    var path = Path.Combine(directory.FullName, "captcha.jpg");
+                    try
+                    {
+                        await File.WriteAllBytesAsync(path, img);
+                        Console.Write($"请打开 {path} 并输入图形验证码（回车取消）：");
+                        var answer = Console.ReadLine()?.Trim();
+                        if (string.IsNullOrEmpty(answer)) throw new OperationCanceledException();
+                        return answer;
+                    }
+                    finally
+                    {
+                        File.Delete(path);
+                        directory.Delete();
+                    }
+                }
                 Utility.WriteLine(ConsoleColor.White, "正在识别验证码.");
                 using var request = new HttpRequestMessage(HttpMethod.Post, orcUrl);
                 using var content = new MultipartFormDataContent {
@@ -160,15 +181,15 @@ namespace CtYun
                     "image"
                 } };
                 request.Content = content;
-                using var response = await client.SendAsync(request);
+                using var response = await OcrClient.SendAsync(request);
                 response.EnsureSuccessStatusCode();
                 var result = await response.Content.ReadAsStringAsync();
-                Utility.WriteLine(ConsoleColor.Green, "识别结果：" + result);
+
                 using var doc = JsonDocument.Parse(result);
                 return doc.RootElement.GetProperty("data").GetString();
             }
-            catch (Exception ex) { 
-            
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
                 Utility.WriteLine(ConsoleColor.Red, "验证码识别错误：" + ex.Message);
                 return "";
             }
@@ -179,7 +200,10 @@ namespace CtYun
             try
             {
                 using var content = new StringContent("{\"getCnt\":20,\"desktopTypes\":[\"1\",\"2001\",\"2002\",\"2003\"],\"sortType\":\"createTimeV1\"}", Encoding.UTF8, "application/json");
-                return (await PostAsync("https://desk.ctyun.cn:8810/api/desktop/client/pageDesktop", content, AppJsonSerializerContext.Default.ResultBaseClientInfo)).Data.DesktopList;
+                var result = await PostAsync("https://desk.ctyun.cn:8810/api/desktop/client/pageDesktop", content, AppJsonSerializerContext.Default.ResultBaseClientInfo);
+                if (result?.Success == true) return result.Data?.DesktopList;
+                Utility.WriteLine(ConsoleColor.Red, $"设备列表请求失败，错误码 {result?.Code}");
+                return null;
             }
             catch (Exception ex)
             {
